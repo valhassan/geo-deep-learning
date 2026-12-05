@@ -173,7 +173,7 @@ class DinoVisionTransformer(nn.Module):
                 qkv_bias=qkv_bias,
                 proj_bias=proj_bias,
                 ffn_bias=ffn_bias,
-                drop_path=drop_path_rate,
+                drop_path=drop_path_rate * i / max(depth - 1, 1),
                 norm_layer=norm_layer_cls,
                 act_layer=nn.GELU,
                 ffn_layer=ffn_layer_cls,
@@ -220,7 +220,7 @@ class DinoVisionTransformer(nn.Module):
         self,
         r: int = 16,
         alpha: int = 32,
-        dropout_rate: float = 0.05,
+        dropout_rate: float = 0.0,
     ) -> None:
         """Inject DoRA wrappers into the QKV layers."""
         for block in self.blocks:
@@ -900,7 +900,7 @@ class DINOv3Adapter(nn.Module):
         conv_inplane: int = 64,
         n_points: int = 4,
         deform_num_heads: int = 16,
-        drop_path_rate: float = 0.3,
+        drop_path_rate: float = 0.0,
         init_values: float = 0.0,
         with_cffn: bool = True,  # noqa: FBT001, FBT002
         cffn_ratio: float = 0.25,
