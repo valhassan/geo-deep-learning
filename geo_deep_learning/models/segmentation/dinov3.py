@@ -1,5 +1,7 @@
 """DINOv3 segmentation model."""
 
+from typing import Literal
+
 import torch
 import torch.nn.functional as fn
 from torch import Tensor, nn
@@ -15,6 +17,8 @@ from geo_deep_learning.models.heads.segmentation_head import (
 _SAT_MEAN = (0.430, 0.411, 0.296)
 _SAT_STD = (0.213, 0.156, 0.143)
 
+FinetuneMode = Literal["frozen", "dora", "full"]
+
 
 class DINOv3SegmentationModel(nn.Module):
     """DINOv3 segmentation model."""
@@ -23,13 +27,14 @@ class DINOv3SegmentationModel(nn.Module):
         self,
         num_classes: int = 1,
         *,
-        use_dora: bool = False,
+        finetune_mode: FinetuneMode = "dora",
+        backbone_drop_path: float = 0.0,
         pretrained: bool = True,
     ) -> None:
         """Initialize DINOv3 segmentation model."""
         super().__init__()
-        backbone = vit_large(pretrained=pretrained)
-        if use_dora:
+        backbone = vit_large(pretrained=pretrained, drop_path_rate=backbone_drop_path)
+        if finetune_mode == "dora":
             backbone.inject_dora()
         self.encoder = DINOv3Adapter(backbone=backbone)
         embed_dim = self.encoder.backbone.embed_dim
@@ -43,14 +48,20 @@ class DINOv3SegmentationModel(nn.Module):
         self.head = SegmentationHead(in_channels=256, num_classes=num_classes)
         self.register_buffer("sat_mean", torch.tensor(_SAT_MEAN).view(1, 3, 1, 1))
         self.register_buffer("sat_std", torch.tensor(_SAT_STD).view(1, 3, 1, 1))
-        self._manage_gradients(use_dora=use_dora)
+        self._manage_gradients(finetune_mode)
 
-    def _manage_gradients(self, *, use_dora: bool = False) -> None:
-        """Freeze the backbone. Train the adapter, decoder, head, and DoRA."""
+    def _manage_gradients(self, mode: FinetuneMode) -> None:
+        """Adapter, decoder and head always train. The mode decides the backbone."""
         for name, param in self.named_parameters():
-            on_backbone = name.startswith("encoder.backbone.")
-            dora = "lora_" in name or "mag_" in name
-            param.requires_grad = (not on_backbone) or (use_dora and dora)
+            if not name.startswith("encoder.backbone."):
+                param.requires_grad = True
+            elif mode == "full":
+                # local_cls_norm only runs on DINO local crops, never here.
+                param.requires_grad = ".local_cls_norm." not in name
+            else:
+                param.requires_grad = mode == "dora" and (
+                    "lora_" in name or "mag_" in name
+                )
 
     def forward(
         self,
