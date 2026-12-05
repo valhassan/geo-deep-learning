@@ -17,13 +17,20 @@ from lightning.pytorch.cli import LRSchedulerCallable, OptimizerCallable
 from torch import Tensor, nn
 
 from geo_deep_learning.datasets.wds_dataset import GEO_KEYS
-from geo_deep_learning.models.segmentation.dinov3 import DINOv3SegmentationModel
+from geo_deep_learning.models.segmentation.dinov3 import (
+    DINOv3SegmentationModel,
+    FinetuneMode,
+)
 from geo_deep_learning.tools.augmentation import RandomD4, RandomPlanckian
 from geo_deep_learning.tools.metrics.segmentation_iou import IoU
 from geo_deep_learning.tools.utils import load_weights_from_checkpoint, normalization
 from geo_deep_learning.tools.visualization import visualize_prediction
 
 logger = logging.getLogger(__name__)
+
+_BACKBONE = "encoder.backbone."
+_EMBED_PARAMS = ("patch_embed.", "cls_token", "storage_tokens", "mask_token")
+_TOKEN_PARAMS = ("cls_token", "storage_tokens", "mask_token", "level_embed")
 
 
 class SegmentationDINOv3(LightningModule):
@@ -36,7 +43,10 @@ class SegmentationDINOv3(LightningModule):
         num_classes: int,
         max_samples: int,
         loss: Callable,
-        use_dora: bool = False,
+        finetune_mode: FinetuneMode = "dora",
+        backbone_drop_path: float = 0.0,
+        backbone_lr_scale: float = 1.0,
+        layer_decay: float = 1.0,
         pretrained: bool = True,
         optimizer: OptimizerCallable = torch.optim.Adam,
         scheduler: LRSchedulerCallable = torch.optim.lr_scheduler.ConstantLR,
@@ -52,7 +62,10 @@ class SegmentationDINOv3(LightningModule):
         self.image_size = image_size
         self.weights_from_checkpoint_path = weights_from_checkpoint_path
         self.load_parts = load_parts
-        self.use_dora = use_dora
+        self.finetune_mode = finetune_mode
+        self.backbone_drop_path = backbone_drop_path
+        self.backbone_lr_scale = backbone_lr_scale
+        self.layer_decay = layer_decay
         self.pretrained = pretrained
         self.optimizer = optimizer
         self.scheduler = scheduler
@@ -97,7 +110,8 @@ class SegmentationDINOv3(LightningModule):
         """Build the segmentation model and optionally load a checkpoint."""
         self.model = DINOv3SegmentationModel(
             num_classes=self.num_classes,
-            use_dora=self.use_dora,
+            finetune_mode=self.finetune_mode,
+            backbone_drop_path=self.backbone_drop_path,
             pretrained=self.pretrained,
         )
         if self.weights_from_checkpoint_path:
@@ -117,10 +131,35 @@ class SegmentationDINOv3(LightningModule):
         self.geometric_aug = self.geometric_aug.to(self.device)
         self.radiometric_aug = self.radiometric_aug.to(self.device)
 
+    def _lr_scale(self, name: str) -> float:
+        if not name.startswith(_BACKBONE) or "lora_" in name or "mag_" in name:
+            return 1.0
+        n_blocks = self.model.encoder.backbone.n_blocks
+        rest = name.removeprefix(_BACKBONE)
+        if rest.startswith("blocks."):
+            layer = int(rest.split(".")[1]) + 1
+        elif rest.startswith(_EMBED_PARAMS):
+            layer = 0
+        else:
+            layer = n_blocks + 1
+        return self.backbone_lr_scale * self.layer_decay ** (n_blocks + 1 - layer)
+
     def configure_optimizers(self) -> tuple[list[torch.optim.Optimizer], list[dict]]:
-        """One AdamW group. Every trainable parameter uses the configured decay."""
-        trainable = [param for param in self.model.parameters() if param.requires_grad]
-        optimizer = self.optimizer(trainable)
+        """Group by (lr scale, decay). 1-D params and tokens get no weight decay."""
+        groups: dict[tuple[float, bool], list[Tensor]] = {}
+        for name, param in self.model.named_parameters():
+            if not param.requires_grad:
+                continue
+            no_decay = param.ndim <= 1 or name.endswith(_TOKEN_PARAMS)
+            groups.setdefault((self._lr_scale(name), no_decay), []).append(param)
+        optimizer = self.optimizer(
+            [
+                {"params": params, **({"weight_decay": 0.0} if no_decay else {})}
+                for (_, no_decay), params in groups.items()
+            ],
+        )
+        for group, (scale, _) in zip(optimizer.param_groups, groups, strict=True):
+            group["lr"] *= scale
         scheduler = self.scheduler(optimizer)
         return [optimizer], [{"scheduler": scheduler, **self.scheduler_config}]
 
