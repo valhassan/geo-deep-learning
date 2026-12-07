@@ -19,6 +19,8 @@ dependencies = [
     "colorlog>=6.7.0",
     "PyYAML>=6.0",
     "jsonargparse[signatures]>=4.27.7",
+    "scipy>=1.11.0",
+    "pycocotools>=2.0.7",
     ]
 
 [project.optional-dependencies]
@@ -89,6 +91,10 @@ ignore = [
 fixable = ["ALL"]
 unfixable = []
 dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "D", "PLR2004", "SLF001", "INP001"]
+"scripts/**" = ["INP001"]
 
 [tool.ruff.format]
 quote-style = "double"
