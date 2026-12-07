@@ -3,15 +3,19 @@
 import json
 import logging
 import math
+import random
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+import pandas as pd
 import torch
 import webdataset as wds
 import yaml
 from pytorch_lightning.utilities import rank_zero_only
-from torch.utils.data import default_collate
+from torch.utils.data import default_collate, get_worker_info
 
 from geo_deep_learning.tools.utils import manage_bands, normalization
 
@@ -21,6 +25,8 @@ GEO_KEYS = ("edt", "roads_centerline_weight")
 _BUILDING_GEO = ("edt",)
 _ROAD_GEO = ("roads_centerline_weight",)
 _GEO_GROUPS = ((_BUILDING_GEO, "buildings_geo"), (_ROAD_GEO, "roads_geo"))
+INSTANCE_IGNORE = 65535
+SEMANTIC_IGNORE = 255
 
 
 def _collate_geo(samples: list[dict[str, Any]]) -> dict[str, Any]:
@@ -107,8 +113,60 @@ def create_shard_split_paths(
     )
 
 
+def compute_sample_weights(  # noqa: PLR0913
+    rows: pd.DataFrame,
+    target_rare_frac: float | None = 0.3,
+    max_site_frac: float | None = 0.15,
+    max_boost: float = 4.0,
+    n_iter: int = 50,
+    name: str = "",
+) -> dict[str, float]:
+    """Per-key repeat weights hitting a rare share and a per-site cap (IPF)."""
+    rare = ((rows["n_structure"] + rows["n_foundation"]) > 0).to_numpy()
+    codes, sites = pd.factorize(rows["site"])
+    cap = 1.0 if max_site_frac is None else max(max_site_frac, 1 / len(sites))
+    w = np.ones(len(rows))
+    for _ in range(n_iter):
+        r = w[rare].sum() / w.sum()
+        if target_rare_frac is not None and 0 < r < 1:
+            w[rare] *= target_rare_frac / r
+            w[~rare] *= (1 - target_rare_frac) / (1 - r)
+        share = np.bincount(codes, weights=w) / w.sum()
+        w *= np.minimum(1.0, cap / share)[codes]
+        w = np.minimum(w / w.mean(), max_boost)
+
+    rare_frac = w[rare].sum() / w.sum()
+    share = np.bincount(codes, weights=w) / w.sum()
+    base = np.bincount(codes) / len(rows)
+    logger.info(
+        "%s weights: rare %.3f -> %.3f, site cap %.3f, max weight %.2f",
+        name, rare.mean(), rare_frac, cap, w.max(),
+    )
+    for site, b, a in sorted(zip(sites, base, share, strict=True), key=lambda t: -t[1]):
+        logger.info("%s site %s: %.3f -> %.3f", name, site, b, a)
+    if target_rare_frac is not None and abs(rare_frac - target_rare_frac) > 0.01:  # noqa: PLR2004
+        logger.warning(
+            "%s rare share %.3f misses target %.3f (max_boost=%.1f)",
+            name, rare_frac, target_rare_frac, max_boost,
+        )
+    if share.max() > cap + 0.01:
+        logger.warning("%s site share %.3f exceeds cap %.3f", name, share.max(), cap)
+    return dict(zip(rows["key"], w.tolist(), strict=True))
+
+
+def _keys(value: object) -> set[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, str | Path):
+        text = Path(value).read_text().splitlines()
+        keys = {line.strip() for line in text if line.strip()}
+        return keys or None
+    return {str(item) for item in value}
+
+
 def create_sensor_datasets(
     sensor_configs_path: str,
+    task: str = "segmentation",
     **common_kwargs: object,
 ) -> dict[str, Any]:
     """
@@ -116,17 +174,26 @@ def create_sensor_datasets(
 
     Args:
         sensor_configs_path: Path to the sensor configurations YAML file
+        task: "segmentation" or "instance"
         **common_kwargs: Common arguments for all datasets
 
     Returns:
         Dict mapping sensor_name -> MultiSensorWebDataset
 
     """
+    allowlist_val_from_train = bool(
+        common_kwargs.pop("allowlist_val_from_train", False),
+    )
     sensor_configs = load_sensor_configs(sensor_configs_path)
+    dataset_cls = InstanceShardedDataset if task == "instance" else ShardedDataset
     datasets = {}
     for sensor_name, config in sensor_configs.items():
         try:
             datasets[sensor_name] = {}
+            extra = {}
+            if task == "instance":
+                default_csv = Path(config["manifest_path"]).parent / "patches.csv"
+                extra["patches_csv"] = config.get("patches_csv", default_csv)
             allowed_splits = config.get("splits", ["trn", "val", "tst"])
             for split in ["trn", "val", "tst"]:
                 if split not in allowed_splits:
@@ -139,7 +206,7 @@ def create_sensor_datasets(
                 if len(shard_paths) == 0:
                     log_dataset(sensor_name, split, valid=False)
                     continue
-                datasets[sensor_name][split] = ShardedDataset(
+                datasets[sensor_name][split] = dataset_cls(
                     sensor_name=sensor_name,
                     shard_paths=shard_paths,
                     patch_count=patch_count,
@@ -147,15 +214,30 @@ def create_sensor_datasets(
                     split=split,
                     wavelength_keys=config.get("wavelength_keys"),
                     band_indices=config.get("band_indices"),
+                    **extra,
                     **common_kwargs,
                 )
-
+                made = datasets[sensor_name][split]
                 log_dataset(
                     sensor_name,
                     split,
                     len(shard_paths),
-                    patch_count,
+                    made.patch_count,
                     valid=True,
+                )
+            train_ds = datasets[sensor_name].get("trn")
+            kept = train_ds.key_allowlist if train_ds is not None else None
+            if allowlist_val_from_train and kept:
+                datasets[sensor_name]["val"] = dataset_cls(
+                    sensor_name=sensor_name,
+                    shard_paths=list(train_ds.shard_paths),
+                    patch_count=len(train_ds.key_allowlist),
+                    normalization_stats_path=config["stats_path"],
+                    split="val",
+                    wavelength_keys=config.get("wavelength_keys"),
+                    band_indices=config.get("band_indices"),
+                    **extra,
+                    **common_kwargs,
                 )
         except Exception:
             logger.exception(
@@ -176,6 +258,8 @@ class ShardedDataset:
     - Metadata parsing and encoding
     """
 
+    map_handler = staticmethod(wds.warn_and_continue)
+
     def __init__(  # noqa: PLR0913
         self,
         sensor_name: str,
@@ -192,6 +276,7 @@ class ShardedDataset:
         std: list[float] | None = None,
         wavelength_keys: list[str] | None = None,
         band_indices: list[int] | None = None,
+        key_allowlist: object = None,
     ) -> None:
         """
         Initialize MultiSensorWebDataset.
@@ -211,6 +296,7 @@ class ShardedDataset:
             std: Optional list of std values for normalization
             wavelength_keys: Optional list of metadata keys for wavelengths
             band_indices: Optional list of band indices to select from the image
+            key_allowlist: Keys to keep, as a set or a newline-separated file
 
         """
         super().__init__()
@@ -233,6 +319,9 @@ class ShardedDataset:
         self.wavelengths_cache = {}
         self.dataset = None
         self.seed = seed
+        self.key_allowlist = _keys(key_allowlist)
+        if self.key_allowlist is not None:
+            self.patch_count = len(self.key_allowlist)
 
     def _load_normalization_stats(
         self,
@@ -473,6 +562,15 @@ class ShardedDataset:
             logger.warning("Error extracting wavelengths: %s", e)
             return torch.tensor([0.0] * len(wavelengths_keys), dtype=torch.float32)
 
+    def _select(self, dataset: wds.WebDataset) -> wds.WebDataset:
+        if not self.key_allowlist:
+            return dataset
+        allowed = self.key_allowlist
+        return dataset.select(lambda sample: sample["__key__"] in allowed)
+
+    def _resample(self, dataset: wds.WebDataset) -> wds.WebDataset:
+        return dataset
+
     def build_web_dataset(self) -> wds.WebDataset:
         """Create optimized WebDataset pipeline for HPC."""
         shard_list = sorted(self.shard_paths)
@@ -495,7 +593,8 @@ class ShardedDataset:
                 empty_check=False,
                 seed=self.seed,
             )
-            dataset = dataset.shuffle(self.shuffle_buffer)
+            dataset = self._select(dataset)
+            dataset = self._resample(dataset).shuffle(self.shuffle_buffer)
         else:
             dataset = wds.WebDataset(
                 urls=shard_list,
@@ -504,12 +603,97 @@ class ShardedDataset:
                 workersplitter=wds.split_by_worker,
                 empty_check=False,
             )
+            dataset = self._select(dataset)
         return (
             dataset.decode(handler=wds.warn_and_continue)
-            .map(self._process_sample, handler=wds.warn_and_continue)
+            .map(self._process_sample, handler=self.map_handler)
             .batched(
                 self.batch_size,
                 collation_fn=_collate_geo,
                 partial=self.split != "trn",
             )
         )
+
+
+class InstanceShardedDataset(ShardedDataset):
+    """Instance shards: semantic + instance ID map + per-id class table."""
+
+    map_handler = staticmethod(wds.reraise_exception)
+
+    def __init__(  # noqa: PLR0913
+        self,
+        *args: Any,  # noqa: ANN401
+        patches_csv: str | Path | None = None,
+        fragment_px: int = 30,
+        max_instances: int = 512,
+        target_rare_frac: float | None = 0.3,
+        max_site_frac: float | None = 0.15,
+        max_boost: float = 4.0,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> None:
+        """Init; computes train repeat weights from patches.csv."""
+        super().__init__(*args, **kwargs)
+        self.fragment_px = fragment_px
+        self.max_instances = max_instances
+        self.sample_weights = None
+        if self.split == "trn" and patches_csv is not None:
+            rows = pd.read_csv(patches_csv)
+            self.sample_weights = compute_sample_weights(
+                rows[rows["split"] == "trn"],
+                target_rare_frac=target_rare_frac,
+                max_site_frac=max_site_frac,
+                max_boost=max_boost,
+                name=self.sensor_name,
+            )
+
+    def _resample(self, dataset: wds.WebDataset) -> wds.WebDataset:
+        return dataset.compose(self._repeat) if self.sample_weights else dataset
+
+    def _repeat(self, src: Iterator[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+        worker = get_worker_info()
+        wid = worker.id if worker else 0
+        dist = torch.distributed
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        rng = random.Random(f"{self.seed}-{rank}-{wid}")  # noqa: S311
+        for sample in src:
+            w = self.sample_weights[sample["__key__"]]
+            for _ in range(int(w) + (rng.random() < w - int(w))):
+                yield dict(sample)
+
+    def _process_sample(self, sample: dict[str, Any]) -> dict[str, Any]:
+        key = sample["__key__"]
+        entries = sample["instances.json"]
+        max_id = max((d["id"] for d in entries), default=0)
+        if max_id > self.max_instances:
+            msg = f"{key}: instance id {max_id} > max_instances={self.max_instances}"
+            raise ValueError(msg)
+
+        out = super()._process_sample(
+            {**sample, "label_patch.npy": sample["semantic.npy"]},
+        )
+        semantic = out["mask"].view(1, *out["mask"].shape[-2:])
+        instance = torch.from_numpy(sample["instance.npy"].astype(np.int32))[None]
+        instance[instance == INSTANCE_IGNORE] = -1
+
+        size = self.max_instances + 1
+        inst_class = torch.full((size,), -1, dtype=torch.long)
+        inst_truncated = torch.zeros(size, dtype=torch.bool)
+        drop = []
+        for d in entries:
+            if d["truncated"] and d["area_px"] < self.fragment_px:
+                drop.append(d["id"])
+                continue
+            inst_class[d["id"]] = d["class_id"]
+            inst_truncated[d["id"]] = d["truncated"]
+        if drop:
+            frag = torch.isin(instance, torch.tensor(drop, dtype=torch.int32))
+            instance[frag] = -1
+            semantic[frag] = SEMANTIC_IGNORE
+
+        out.update(
+            mask=semantic,
+            instance=instance,
+            inst_class=inst_class,
+            inst_truncated=inst_truncated,
+        )
+        return out
