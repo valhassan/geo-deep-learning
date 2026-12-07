@@ -12,6 +12,8 @@ from geo_deep_learning.datasets.wds_dataset import create_sensor_datasets
 
 logger = logging.getLogger(__name__)
 
+MIN_INSTANCE_SHUFFLE = 256
+
 
 class MultiSensorDataModule(LightningDataModule):
     """PyTorch Lightning DataModule for multi-sensor Earth observation data."""
@@ -30,6 +32,15 @@ class MultiSensorDataModule(LightningDataModule):
         shuffle_buffer: int = 0,
         mix_temperature: float = 0.5,
         seed: int | None = None,
+        task: str = "segmentation",
+        fragment_px: int = 30,
+        max_instances: int = 512,
+        target_rare_frac: float | None = 0.3,
+        max_site_frac: float | None = 0.15,
+        max_boost: float = 4.0,
+        key_allowlist: str | None = None,
+        *,
+        allowlist_val_from_train: bool = False,
     ) -> None:
         """
         Initialize MultiSensorDataModule.
@@ -48,9 +59,40 @@ class MultiSensorDataModule(LightningDataModule):
             mix_temperature: Train RandomMix exponent. p_i ∝ n_i^T
                 (0=equal, 0.5=sqrt, 1=counts). Val/test always use 1.
             seed: Random seed for shuffling
+            task: "segmentation" or "instance"
+            fragment_px: Instance only. Truncated instances below this area are
+                set to ignore. 0 disables.
+            max_instances: Instance only. Max instance id per patch.
+            target_rare_frac: Instance only. Train share of patches with a
+                structure or foundation. None disables.
+            max_site_frac: Instance only. Per-site train share cap. None disables.
+            max_boost: Instance only. Max repeat weight per patch.
+            key_allowlist: Newline-separated keys. Other samples are dropped.
+            allowlist_val_from_train: Build val from the train shards, same keys.
 
         """
         super().__init__()
+        if task not in {"segmentation", "instance"}:
+            msg = f"Unknown task: {task}"
+            raise ValueError(msg)
+        if task == "instance" and shuffle_buffer < MIN_INSTANCE_SHUFFLE:
+            msg = (
+                f"task=instance needs shuffle_buffer >= {MIN_INSTANCE_SHUFFLE} "
+                f"(got {shuffle_buffer}); repeated samples would share batches"
+            )
+            raise ValueError(msg)
+        self.task = task
+        self.instance_kwargs = (
+            {
+                "fragment_px": fragment_px,
+                "max_instances": max_instances,
+                "target_rare_frac": target_rare_frac,
+                "max_site_frac": max_site_frac,
+                "max_boost": max_boost,
+            }
+            if task == "instance"
+            else {}
+        )
 
         self.sensor_configs_path = sensor_configs_path
         self.model_type = model_type
@@ -64,6 +106,8 @@ class MultiSensorDataModule(LightningDataModule):
         self.mean = mean
         self.std = std
         self.epoch_size = epoch_size
+        self.key_allowlist = key_allowlist
+        self.allowlist_val_from_train = allowlist_val_from_train
         self.datasets = {}
         self.train_loader = None
         self.val_loader = None
@@ -87,6 +131,10 @@ class MultiSensorDataModule(LightningDataModule):
             std=self.std,
             shuffle_buffer=self.shuffle_buffer,
             seed=self.seed,
+            task=self.task,
+            key_allowlist=self.key_allowlist,
+            allowlist_val_from_train=self.allowlist_val_from_train,
+            **self.instance_kwargs,
         )
         self._compute_patch_counts()
         self._setup_train_loader()
