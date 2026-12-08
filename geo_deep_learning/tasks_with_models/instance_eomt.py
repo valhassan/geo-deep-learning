@@ -12,6 +12,7 @@ from torchmetrics.detection import MeanAveragePrecision
 from geo_deep_learning.models.instance.eomt_dofa import EoMTDOFA
 from geo_deep_learning.models.instance.optim import build_param_groups
 from geo_deep_learning.models.instance.predict import (
+    building_size_counts,
     filter_predictions,
     greedy_counts,
     predict_instances,
@@ -28,6 +29,7 @@ from geo_deep_learning.tools.utils import load_weights_from_checkpoint, standard
 logger = logging.getLogger(__name__)
 
 _NEW = {"q", "class_head", "mask_head", "upscale"}
+_SIZE_NAMES = ("lt100", "100_400", "gt400")
 
 
 def shift_labels(targets: list[dict[str, Tensor]]) -> list[dict[str, Tensor]]:
@@ -153,6 +155,10 @@ class InstanceEoMT(LightningModule):
         self.anneal_start = tuple(anneal_start)
         self.anneal_end = tuple(anneal_end)
         self.labels = class_labels or [str(i) for i in range(num_classes)]
+        if "building" in self.labels:
+            self.building_id = self.labels.index("building")
+        else:
+            self.building_id = 0
         self.criterion = MaskClassificationLoss(
             num_classes=num_classes,
             num_points=num_points,
@@ -344,6 +350,8 @@ class InstanceEoMT(LightningModule):
         self._fp = torch.zeros(self.num_classes, device=device)
         self._fn = torch.zeros(self.num_classes, device=device)
         self._cls_hits = torch.zeros(self.num_classes, device=device)
+        self._size_tp = torch.zeros(len(_SIZE_NAMES), device=device)
+        self._size_fn = torch.zeros(len(_SIZE_NAMES), device=device)
         self._map_batches = 0
 
     def validation_step(self, batch: dict[str, Tensor], batch_idx: int) -> None:
@@ -377,10 +385,18 @@ class InstanceEoMT(LightningModule):
                 self._cls_hits[class_id] += 1
         self._map_batches += 1
         scored = filter_predictions(instances, self.score_thresh)
-        tp, fp, fn = greedy_counts(scored, _metric_targets(targets), self.num_classes)
+        metric_targets = _metric_targets(targets)
+        tp, fp, fn = greedy_counts(scored, metric_targets, self.num_classes)
         self._tp += tp
         self._fp += fp
         self._fn += fn
+        size_tp, size_fn = building_size_counts(
+            scored,
+            metric_targets,
+            self.building_id,
+        )
+        self._size_tp += size_tp
+        self._size_fn += size_fn
         if batch_idx == 0 and self.trainer.is_global_zero:
             self._viz = _viz_payload(batch, scored, targets, self.max_viz)
 
@@ -403,15 +419,28 @@ class InstanceEoMT(LightningModule):
                 metric.reset()
             self.map.reset()
         tp, fp, fn = self._tp, self._fp, self._fn
+        size_tp, size_fn = self._size_tp, self._size_fn
         if dist.is_available() and dist.is_initialized():
             dist.all_reduce(tp)
             dist.all_reduce(fp)
             dist.all_reduce(fn)
+            dist.all_reduce(size_tp)
+            dist.all_reduce(size_fn)
         for class_id, name in enumerate(self.labels):
             precision = tp[class_id] / (tp[class_id] + fp[class_id]).clamp(min=1)
             recall = tp[class_id] / (tp[class_id] + fn[class_id]).clamp(min=1)
             self.log(f"val_precision_{name}", precision, sync_dist=False)
             self.log(f"val_recall_{name}", recall, sync_dist=False)
+        building = self.labels[self.building_id]
+        for index, bin_name in enumerate(_SIZE_NAMES):
+            support = size_tp[index] + size_fn[index]
+            if support > 0:
+                self.log(
+                    f"val_recall_{building}_{bin_name}",
+                    size_tp[index] / support,
+                    sync_dist=False,
+                )
+            self.log(f"val_fn_{building}_{bin_name}", size_fn[index], sync_dist=False)
 
 
 def _anneal(start: float, step: float, end: float, power: float, total: float) -> float:
