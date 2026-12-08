@@ -6,6 +6,9 @@ from torch import Tensor
 from geo_deep_learning.models.instance.eomt_dofa import EoMTDOFA
 
 _IOU_AT = 0.5
+_SIZE_LT = 100
+_SIZE_MID = 400
+_N_SIZE_BINS = 3
 
 
 def predict_instances(
@@ -120,3 +123,45 @@ def greedy_counts(
                     fp[class_id] += 1
             fn[class_id] += (~taken).sum()
     return tp, fp, fn
+
+
+def _size_bins(areas: Tensor) -> Tensor:
+    bins = torch.full((areas.shape[0],), 2, dtype=torch.long, device=areas.device)
+    bins[areas < _SIZE_LT] = 0
+    mid = (areas >= _SIZE_LT) & (areas <= _SIZE_MID)
+    bins[mid] = 1
+    return bins
+
+
+def building_size_counts(
+    preds: list[dict[str, Tensor]],
+    targets: list[dict[str, Tensor]],
+    class_id: int = 0,
+) -> tuple[Tensor, Tensor]:
+    """TP and FN at IoU 0.5 for one class, binned by GT area."""
+    device = preds[0]["scores"].device if preds else torch.device("cpu")
+    tp = torch.zeros(_N_SIZE_BINS, device=device)
+    fn = torch.zeros(_N_SIZE_BINS, device=device)
+    for pred, target in zip(preds, targets, strict=True):
+        gt_masks = target["masks"][target["labels"] == class_id]
+        if gt_masks.numel() == 0:
+            continue
+        bins = _size_bins(gt_masks.flatten(1).sum(1))
+        pred_keep = pred["labels"] == class_id
+        pred_masks = pred["masks"][pred_keep]
+        taken = torch.zeros(gt_masks.shape[0], dtype=torch.bool, device=device)
+        if pred_masks.numel():
+            order = pred["scores"][pred_keep].argsort(descending=True)
+            ious = mask_iou(pred_masks[order], gt_masks)
+            for row in range(ious.shape[0]):
+                scores = ious[row].clone()
+                scores[taken] = -1
+                match = int(scores.argmax())
+                if scores[match] >= _IOU_AT:
+                    taken[match] = True
+        for index, bin_id in enumerate(bins.tolist()):
+            if taken[index]:
+                tp[int(bin_id)] += 1
+            else:
+                fn[int(bin_id)] += 1
+    return tp, fn
