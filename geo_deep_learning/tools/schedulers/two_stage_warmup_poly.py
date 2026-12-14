@@ -22,6 +22,12 @@ class TwoStageWarmupPolySchedule(LRScheduler):
         self.poly_power = poly_power
         super().__init__(optimizer, last_epoch)
 
+    def _poly(self, base_lr: float, adjusted: float, span: float) -> float:
+        # A negative base raised to a fractional power is complex, and AdamW
+        # then dies in the weight-decay multiply.
+        remaining = max(0.0, 1.0 - adjusted / span)
+        return base_lr * remaining**self.poly_power
+
     def get_lr(self) -> list[float]:  # noqa: D102
         step = self.last_epoch
         lrs = []
@@ -33,7 +39,7 @@ class TwoStageWarmupPolySchedule(LRScheduler):
                 else:
                     adjusted = max(0, step - head_warmup)
                     span = max(1, self.total_steps - head_warmup)
-                    lr = base_lr * (1 - (adjusted / span)) ** self.poly_power
+                    lr = self._poly(base_lr, adjusted, span)
             elif step < head_warmup:
                 lr = 0
             elif step < head_warmup + backbone_warmup:
@@ -41,6 +47,6 @@ class TwoStageWarmupPolySchedule(LRScheduler):
             else:
                 adjusted = max(0, step - head_warmup - backbone_warmup)
                 span = max(1, self.total_steps - head_warmup - backbone_warmup)
-                lr = base_lr * (1 - (adjusted / span)) ** self.poly_power
+                lr = self._poly(base_lr, adjusted, span)
             lrs.append(lr)
         return lrs
