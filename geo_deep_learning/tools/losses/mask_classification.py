@@ -281,7 +281,8 @@ class MaskClassificationLoss(nn.Module):
                 if tgt.numel()
             ],
         )[:, None]
-        ignore = torch.stack([targets[int(b)]["ignore"] for b in batch_idx])[:, None]
+        ignore = torch.stack([target["ignore"] for target in targets])
+        ignore = ignore[batch_idx][:, None]
         with torch.no_grad():
             coords, valid = self._sample_points(src.detach(), ignore, coord_fn)
         point_logits = point_sample(src, coord_fn(coords)).squeeze(1)
