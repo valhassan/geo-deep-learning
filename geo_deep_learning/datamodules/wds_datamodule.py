@@ -220,7 +220,12 @@ class MultiSensorDataModule(LightningDataModule):
         epoch_size = self.epoch_size
         if epoch_size is None:
             epoch_size = self._calculate_epoch_size(self.trn_patch_count, "trn")
-        self.train_loader = self.train_loader.with_epoch(epoch_size)
+        # with_epoch stops iteration. It does not define __len__, so Lightning
+        # treats the loader as infinite and the LR schedule gets total_steps=-1.
+        self.train_loader = self.train_loader.with_epoch(epoch_size).with_length(
+            epoch_size,
+            silent=True,
+        )
 
     def _setup_val_loader(self) -> None:
         """Set up validation loader."""
@@ -254,7 +259,10 @@ class MultiSensorDataModule(LightningDataModule):
             persistent_workers=(self.num_workers > 0),
         )
         epoch_size = self._calculate_epoch_size(self.val_patch_count, "val")
-        self.val_loader = self.val_loader.with_epoch(epoch_size)
+        self.val_loader = self.val_loader.with_epoch(epoch_size).with_length(
+            epoch_size,
+            silent=True,
+        )
 
     def _setup_test_loader(self) -> None:
         """Set up test loader."""
