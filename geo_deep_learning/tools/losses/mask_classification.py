@@ -94,7 +94,7 @@ def _mask_dice(
 class MaskClassificationLoss(nn.Module):
     """Hungarian match, then class CE + mask BCE + dice on sampled points."""
 
-    def __init__(  # noqa: PLR0913
+    def __init__(  # noqa: PLR0913, PLR0917
         self,
         num_classes: int,
         num_points: int = 12544,
@@ -138,38 +138,74 @@ class MaskClassificationLoss(nn.Module):
                 coord_fn,
             )
 
-    def _match_one(
+    def _match_batch(
         self,
         mask_logits: Tensor,
         class_logits: Tensor,
-        target: dict[str, Tensor],
+        targets: list[dict[str, Tensor]],
         coord_fn: Callable[[Tensor], Tensor],
-    ) -> tuple[Tensor, Tensor]:
-        labels = target["labels"]
+    ) -> list[tuple[Tensor, Tensor]]:
+        """Sample the batch once, then assign each image."""
+        batch, queries = mask_logits.shape[:2]
         device = mask_logits.device
         empty = torch.empty(0, dtype=torch.long, device=device)
-        if labels.numel() == 0:
-            return empty, empty
-        queries = mask_logits.shape[0]
-        points = torch.rand(1, self.num_points, 2, device=device)
-        ignore = target["ignore"][None, None].float()
-        valid = point_sample(ignore, points, nearest=True).flatten() < 0.5  # noqa: PLR2004
+        counts = [int(target["labels"].shape[0]) for target in targets]
+        present = [index for index, count in enumerate(counts) if count]
+        if not present:
+            return [(empty, empty) for _ in range(batch)]
+
+        points = torch.rand(batch, self.num_points, 2, device=device)
+        pred_points = points[:, None].expand(batch, queries, -1, -1)
+        pred_points = coord_fn(pred_points.reshape(-1, self.num_points, 2))
         pred = point_sample(
-            mask_logits[:, None],
-            coord_fn(points.expand(queries, -1, -1)),
-        ).squeeze(1)
+            mask_logits.reshape(batch * queries, 1, *mask_logits.shape[-2:]),
+            pred_points,
+        ).squeeze(1).reshape(batch, queries, self.num_points)
+        ignore = torch.stack([target["ignore"] for target in targets]).float()
+        valid = point_sample(ignore[:, None], points, nearest=True).flatten(1) < 0.5  # noqa: PLR2004
+        repeated = [
+            points[index : index + 1].expand(counts[index], -1, -1)
+            for index in present
+        ]
+        gt_points = torch.cat(repeated)
         gt = point_sample(
-            target["masks"][:, None].float(),
-            points.expand(labels.shape[0], -1, -1),
+            torch.cat([targets[index]["masks"].float() for index in present])[:, None],
+            gt_points,
         ).squeeze(1)
-        cost = self.cost_mask * _pairwise_bce(pred, gt, valid)
-        cost = cost + self.cost_dice * _pairwise_dice(pred, gt, valid)
-        cost = cost + self.cost_class * (-class_logits.softmax(-1)[:, labels])
-        rows, cols = linear_sum_assignment(cost.detach().cpu().numpy())
-        return (
-            torch.as_tensor(rows, dtype=torch.long, device=device),
-            torch.as_tensor(cols, dtype=torch.long, device=device),
-        )
+        probs = class_logits.softmax(-1)
+        costs: list[Tensor | None] = [None] * batch
+        offset = 0
+        for index in present:
+            count = counts[index]
+            sampled = gt[offset : offset + count]
+            offset += count
+            labels = targets[index]["labels"]
+            cost = self.cost_mask * _pairwise_bce(pred[index], sampled, valid[index])
+            cost = cost + self.cost_dice * _pairwise_dice(
+                pred[index], sampled, valid[index],
+            )
+            cost = cost + self.cost_class * (-probs[index][:, labels])
+            costs[index] = cost
+
+        flat = torch.cat([costs[index].reshape(-1) for index in present])  # type: ignore[union-attr]
+        copied = flat.detach().cpu().numpy()
+        indices: list[tuple[Tensor, Tensor]] = []
+        cursor = 0
+        for count in counts:
+            if count == 0:
+                indices.append((empty, empty))
+                continue
+            size = queries * count
+            cost_np = copied[cursor : cursor + size].reshape(queries, count)
+            cursor += size
+            rows, cols = linear_sum_assignment(cost_np)
+            indices.append(
+                (
+                    torch.as_tensor(rows, dtype=torch.long, device=device),
+                    torch.as_tensor(cols, dtype=torch.long, device=device),
+                ),
+            )
+        return indices
 
     def _sample_points(
         self,
@@ -206,10 +242,9 @@ class MaskClassificationLoss(nn.Module):
         coord_fn: Callable[[Tensor], Tensor],
     ) -> dict[str, Tensor]:
         with torch.no_grad():
-            indices = [
-                self._match_one(mask_logits[b], class_logits[b], targets[b], coord_fn)
-                for b in range(mask_logits.shape[0])
-            ]
+            indices = self._match_batch(
+                mask_logits, class_logits, targets, coord_fn,
+            )
         matched = sum(src.numel() for src, _ in indices)
         num_masks = _num_masks(matched, mask_logits.device)
         target_classes = torch.full(
