@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import Callable
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -90,6 +91,40 @@ def _one_class(
     return chosen_preds, chosen_targets
 
 
+def _cpu_list(values: list[object]) -> list[object]:
+    return [
+        item.detach().cpu() if isinstance(item, Tensor) else item for item in values
+    ]
+
+
+class _SegmAP(MeanAveragePrecision):
+    """Gather each state list once. Per-image gather deadlocks."""
+
+    def _sync_dist(
+        self,
+        dist_sync_fn: Callable | None = None,  # noqa: ARG002
+        process_group: Any = None,  # noqa: ANN401
+    ) -> None:
+        if not dist.is_initialized():
+            return
+        world = dist.get_world_size(process_group)
+        if world == 1:
+            return
+        payload: dict[str, list[object]] = {}
+        for name in self._reductions:
+            value = getattr(self, name)
+            if isinstance(value, list):
+                payload[name] = _cpu_list(value)
+        gathered: list[dict[str, list[object]] | None] = [None] * world
+        dist.all_gather_object(gathered, payload, group=process_group)
+        for key in payload:
+            setattr(
+                self,
+                key,
+                [item for part in gathered if part is not None for item in part[key]],
+            )
+
+
 class InstanceEoMT(LightningModule):
     """Train EoMT-DOFA for building, structure, and foundation."""
 
@@ -172,9 +207,9 @@ class InstanceEoMT(LightningModule):
             "iou_type": "segm",
             "max_detection_thresholds": [10, 100, 300],
         }
-        self.map = MeanAveragePrecision(**map_kwargs)
+        self.map = _SegmAP(**map_kwargs)
         self.map_cls = nn.ModuleList(
-            [MeanAveragePrecision(**map_kwargs) for _ in range(num_classes)],
+            [_SegmAP(**map_kwargs) for _ in range(num_classes)],
         )
         self.geometric_aug = RandomD4()
         self.radiometric_aug = RandomPlanckian()
@@ -225,11 +260,18 @@ class InstanceEoMT(LightningModule):
         backbone = sum(group["name"] not in _NEW for group in groups)
         named = [{k: v for k, v in group.items() if k != "name"} for group in groups]
         optimizer = torch.optim.AdamW(named, weight_decay=self.weight_decay)
+        total_steps = self.trainer.estimated_stepping_batches
+        if not isinstance(total_steps, int) or total_steps < 1:
+            msg = (
+                "train loader has no finite length; "
+                f"estimated_stepping_batches={total_steps}"
+            )
+            raise RuntimeError(msg)
         scheduler = TwoStageWarmupPolySchedule(
             optimizer,
             num_backbone_params=backbone,
             warmup_steps=self.warmup_steps,
-            total_steps=int(self.trainer.estimated_stepping_batches),
+            total_steps=total_steps,
             poly_power=self.poly_power,
         )
         return {
@@ -293,7 +335,7 @@ class InstanceEoMT(LightningModule):
                     value,
                     on_step=not sync,
                     on_epoch=True,
-                    sync_dist=sync,
+                    sync_dist=True,
                     batch_size=batch_size,
                 )
         self.log(
@@ -302,7 +344,7 @@ class InstanceEoMT(LightningModule):
             prog_bar=True,
             on_step=not sync,
             on_epoch=True,
-            sync_dist=sync,
+            sync_dist=True,
             batch_size=batch_size,
         )
 
@@ -349,10 +391,8 @@ class InstanceEoMT(LightningModule):
         self._tp = torch.zeros(self.num_classes, device=device)
         self._fp = torch.zeros(self.num_classes, device=device)
         self._fn = torch.zeros(self.num_classes, device=device)
-        self._cls_hits = torch.zeros(self.num_classes, device=device)
         self._size_tp = torch.zeros(len(_SIZE_NAMES), device=device)
         self._size_fn = torch.zeros(len(_SIZE_NAMES), device=device)
-        self._map_batches = 0
 
     def validation_step(self, batch: dict[str, Tensor], batch_idx: int) -> None:
         """Val loss, mAP on the final stage, and greedy precision/recall."""
@@ -382,8 +422,6 @@ class InstanceEoMT(LightningModule):
             )
             if chosen_preds:
                 metric.update(chosen_preds, chosen_targets)
-                self._cls_hits[class_id] += 1
-        self._map_batches += 1
         scored = filter_predictions(instances, self.score_thresh)
         metric_targets = _metric_targets(targets)
         tp, fp, fn = greedy_counts(scored, metric_targets, self.num_classes)
@@ -402,22 +440,18 @@ class InstanceEoMT(LightningModule):
 
     def on_validation_epoch_end(self) -> None:
         """Log mAP and the greedy operating point."""
-        if self._map_batches:
-            stats = self.map.compute()
-            self.log("val_map", stats["map"], sync_dist=True)
-            self.log("val_map_50", stats["map_50"], sync_dist=True)
-            for class_id, (metric, name) in enumerate(
-                zip(self.map_cls, self.labels, strict=True),
-            ):
-                if self._cls_hits[class_id] > 0:
-                    class_stats = metric.compute()
-                    self.log(
-                        f"val_map_50_{name}",
-                        class_stats["map_50"],
-                        sync_dist=True,
-                    )
-                metric.reset()
-            self.map.reset()
+        stats = self.map.compute()
+        self.log("val_map", stats["map"], sync_dist=False)
+        self.log("val_map_50", stats["map_50"], sync_dist=False)
+        for metric, name in zip(self.map_cls, self.labels, strict=True):
+            class_stats = metric.compute()
+            self.log(
+                f"val_map_50_{name}",
+                class_stats["map_50"],
+                sync_dist=False,
+            )
+            metric.reset()
+        self.map.reset()
         tp, fp, fn = self._tp, self._fp, self._fn
         size_tp, size_fn = self._size_tp, self._size_fn
         if dist.is_available() and dist.is_initialized():
